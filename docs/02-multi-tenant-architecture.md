@@ -4,20 +4,23 @@
 | :--- | :--- |
 | **Product** | PhotoStudio ERP (Studio Admin Portal) |
 | **Document** | `02-multi-tenant-architecture.md` |
-| **Version** | 1.0 (Draft — Proposed Baseline) |
-| **Status** | Ready for Technical Review |
-| **Database Baseline** | PostgreSQL 15+ (Required for Native RLS) |
-| **Architecture Style** | Modular Monolith REST API + Shared DB (Pooled with RLS) |
+| **Version** | 1.2 (MySQL 8.0+ InnoDB Migration) |
+| **Status** | DB Schema & Initial Migration Complete |
+| **Backend Stack** | Python 3.12+, FastAPI, SQLAlchemy 2.0 (Clean Sync + `PyMySQL`), Alembic, Pydantic v2 |
+| **Frontend Stack** | React.js (JavaScript, NOT TypeScript), Vite, React Router, Axios, Tailwind CSS |
+| **Database Baseline** | MySQL 8.0+ (InnoDB, `utf8mb4_unicode_ci`) |
+| **PDF / Print Engine** | WeasyPrint (Jinja2 HTML/CSS → PDF) + Browser `@media print` |
+| **Architecture Style** | Modular Monolith REST API + Shared DB (`tenant_id` + Defense-in-Depth Guards) |
 
-> **Stack Assumption:** This document is framework-agnostic at the application tier (e.g., NestJS/Express/Fastify TypeScript, Django, or Laravel all fit cleanly) and recommends **PostgreSQL 15+** because native Row-Level Security (`FORCE ROW LEVEL SECURITY`) provides database-enforced tenant isolation. Final runtime/framework, hosting, and gateway selections are flagged in [Section 10](#10-open-architectural-decisions).
+> **Locked Stack Decision:** The database tier is locked to **MySQL 8.0+ (InnoDB, `utf8mb4_unicode_ci`)** with **Clean Sync SQLAlchemy 2.0 + `PyMySQL`**. Because MySQL does not provide native `FORCE ROW LEVEL SECURITY`, multi-tenant isolation uses the 6-layer strategy documented in Section 3 and [07-database-schema.md](07-database-schema.md). Default locale is **India-first** (`INR`, paise, GST `CGST`/`SGST`/`IGST`, April–March FY numbering, `Asia/Kolkata`).
 
 ---
 
 ## 1. Architectural Principles
 
-1. **Modular Monolith for MVP:** One deployable backend organized into strict domain modules (`auth`, `admin`, `billing`, `settings`, `customers`, `catalog`, `bookings`, `orders`, `invoices`, `payments`, `prints`, `reports`, `files`, `audit`). Avoids premature microservices overhead while preserving clean seams for future extraction.
+1. **Modular Monolith for MVP:** One deployable FastAPI backend organized into 13 strict domain modules (`auth`, `tenants`, `super_admin`, `dashboard`, `customers`, `services`, `bookings`, `orders`, `invoices`, `payments`, `reports`, `subscriptions`, `settings`) with shared infrastructure under `app/core`, `app/db`, and `app/middleware`. Avoids premature microservices overhead while preserving clean seams for future extraction.
 2. **Control Plane vs. Tenant Data Plane Separation:** Platform operations (`SUPER_ADMIN`, SaaS plans, SaaS billing, global audit) are cleanly isolated at routing, authorization, and database table levels from tenant operations (`STUDIO_OWNER`, studio customers/bookings/orders/invoices/payments).
-3. **Defense-in-Depth Tenant Isolation:** Never rely on a single `WHERE tenant_id = ?` convention. Isolation is enforced independently at auth, request context, service layer, composite foreign keys, and PostgreSQL RLS.
+3. **Defense-in-Depth Tenant Isolation:** Never rely on a single `WHERE tenant_id = ?` convention. Isolation is enforced independently at auth, request context, SQLAlchemy `do_orm_execute` / `before_flush` guards, composite `(tenant_id, id)` foreign keys, InnoDB `CHECK` constraints, least-privilege DB grants, and CI static checks.
 4. **Zero Implicit Tenant Trust:** `tenant_id` is **only** derived from the server-verified JWT claim (or internal system job context) — never from request body, query params, path params, or custom headers.
 5. **Single Studio Owner per Tenant (MVP Rule):** Database constraints enforce one active `STUDIO_OWNER` user per tenant in MVP (`UNIQUE` partial index), preventing accidental multi-staff credential sprawl.
 
@@ -42,134 +45,119 @@ flowchart TD
 
     API --> AUTH --> CTX --> ENT --> MOD
 
-    MOD --> PG[("PostgreSQL 15+ (Shared DB + FORCE RLS)")]
+    MOD --> MYSQL[("MySQL 8.0+ InnoDB (Shared DB + Composite FKs)")]
     MOD --> CACHE[("Redis / Memory Cache (Rate Limits + Entitlement TTL)")]
     MOD --> OBJ[("Private Object Storage (tenants/tenant_id/...)")]
     MOD --> WORKER["Background Worker (PDF, Expiry Sweep, Emails)"]
-    WORKER --> PG
+    WORKER --> MYSQL
     WORKER --> OBJ
     WORKER --> MAIL["Transactional Email Provider"]
 ```
 
 ---
 
-## 3. Tenant Isolation Strategy
+## 3. Tenant Isolation Strategy (MySQL 8.0+ InnoDB)
 
-### 3.1 Model Selection: Shared DB + `tenant_id` + PostgreSQL RLS
+### 3.1 Model Selection: Shared DB + `tenant_id` + 6-Layer Isolation
 
 | Option | Cost (100–1000 Studios) | Migration Ops | Isolation Strength | MVP Verdict |
 | :--- | :--- | :--- | :--- | :--- |
-| **Shared DB + `tenant_id` + RLS** | **Lowest** (single DB cluster, pooled connections) | **Single migration run** | **High** (DB kernel enforces policy even if app forgets `WHERE`) | **Selected for MVP** |
-| Schema-per-Tenant | Medium (catalog bloat > 500–1,000 schemas) | Slow loops, partial failures | High (search_path risk if misconfigured) | Rejected |
+| **Shared DB + `tenant_id` + Guards + Composite FKs** | **Lowest** (single DB cluster, pooled connections) | **Single Alembic run** | **Strong** (ORM execute/flush guards + DB composite FKs + CI AST checks) | **Selected for MVP** |
+| Schema-per-Tenant | Medium (metadata bloat > 500–1,000 schemas) | Slow loops, partial failures | High (DB selection risk if misconfigured) | Rejected |
 | Database-per-Tenant | Highest (idle overhead per studio) | Complex fleet orchestration | Highest (physical separation) | Reserved for future Enterprise tier |
 
-### 3.2 Five-Layer Defense-in-Depth Isolation
+### 3.2 Six-Layer Defense-in-Depth Isolation (Replacing PostgreSQL RLS)
 
-1. **Layer 1 — Edge & Auth Verification:** Cryptographically validate JWT signature, `iss`, `aud`, `exp`, and `sid` session validity before any controller executes.
-2. **Layer 2 — Immutable Request Context:** Bind `{ userId, role, tenantId, sessionId, requestId }` into an immutable request-scoped context (`AsyncLocalStorage` / DI request context). Reject requests that attempt to pass a conflicting `tenantId` in DTOs.
-3. **Layer 3 — Service & Repository Layer:** All tenant-scoped repository calls execute inside a DB transaction wrapper (`withTenantTx(ctx, fn)`) and explicitly include `tenant_id` predicates for planner index efficiency.
-4. **Layer 4 — PostgreSQL Row-Level Security (RLS):** Every tenant-scoped table has `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY` with policies checking `current_setting('app.current_tenant_id', true)::uuid`. Application connects via a **non-superuser, `NOBYPASSRLS` role**.
-5. **Layer 5 — Composite Foreign Keys `(tenant_id, id)`:** Foreign keys between tenant-scoped tables include `tenant_id` (e.g., `FOREIGN KEY (tenant_id, customer_id) REFERENCES customers (tenant_id, id)`). This makes cross-tenant row linking physically impossible even if RLS were disabled during a migration mistake.
+MySQL 8.0+ / 9.x does **not** have native `FORCE ROW LEVEL SECURITY`. We compensate with six enforced layers:
 
-### 3.3 PostgreSQL RLS Blueprint (Illustrative DDL)
+1. **Layer 1 — Edge & Auth Verification:** Cryptographically validate EdDSA JWT signature, `iss`, `aud` (`photostudio-studio` vs. `photostudio-admin`), `exp`, and `token_version` before any route executes.
+2. **Layer 2 — Immutable Request Context (`ContextVar`):** Bind `{ user_id, role, tenant_id, session_id, request_id }` from the verified JWT into a request-scoped `ContextVar`. Reject conflicting `tenantId` in request DTOs (`extra="forbid"`).
+3. **Layer 3 — SQLAlchemy 2.0 `do_orm_execute` & `before_flush` Guards:** Every tenant-scoped DB call enters `tenant_session(tenant_id)`. Missing `tenant_id` raises `TenantContextMissingError` (fail-closed!). ORM `SELECT`s inject `with_loader_criteria(TenantScopedMixin, ...)` automatically; ORM `UPDATE`/`DELETE` inject `.where(tenant_id == tid)`; `before_flush` stamps/validates every new/dirty/deleted row and blocks `tenant_id` mutation.
+4. **Layer 4 — InnoDB Composite Foreign Keys `(tenant_id, id)`:** Every tenant-plane parent declares `UNIQUE (tenant_id, id)`, and every child FK uses `(tenant_id, <ref>_id) REFERENCES <parent>(tenant_id, id) ON DELETE RESTRICT`. Cross-tenant row linking is physically rejected by MySQL even in raw SQL.
+5. **Layer 5 — InnoDB `CHECK` Constraints & Generated Unique Columns:** Non-negative money (`>= 0`), valid GST bps (`0..10000`), positive quantities (`> 0`), XOR owner/admin session checks, and a stored generated column `active_owner_tenant_id` enforcing **single active `STUDIO_OWNER` per tenant** at the DB engine level.
+6. **Layer 6 — Least-Privilege DB User & Static CI/AST Checks:** Production runs as a restricted MySQL user (`app_runtime`, never `root` — no `DROP`/`ALTER`/`GRANT`, and no `DELETE` on issued invoices, payments, subscription ledger, or `audit_logs`). CI static checks ban unscoped raw `text()` queries and unreviewed `control_plane_session()` calls.
 
-> Note: Illustrative SQL schema contract only — no migration files are created yet.
+### 3.3 MySQL Composite FK & Single-Owner Blueprint (Illustrative DDL)
+
+See full 23-table schema and exact DDL in [07-database-schema.md](07-database-schema.md).
 
 ```sql
--- Dedicated runtime app role (NEVER superuser, NEVER table owner)
-CREATE ROLE app_runtime NOINHERIT LOGIN PASSWORD '...';
-
--- Dedicated migration role (owns tables, used only by CI/CD migrations)
--- app_runtime receives SELECT/INSERT/UPDATE (and DELETE only on non-financial tables)
-
--- Example tenant-scoped table with composite key
 CREATE TABLE customers (
-    id UUID PRIMARY KEY,
-    tenant_id UUID NOT NULL REFERENCES tenants(id),
-    full_name TEXT NOT NULL,
-    phone_e164 TEXT,
-    email TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (tenant_id, id)
-);
-
-ALTER TABLE customers ENABLE ROW LEVEL SECURITY;
-ALTER TABLE customers FORCE ROW LEVEL SECURITY;
-
--- Fail-closed policy: returns zero rows if app.current_tenant_id is unset/empty
-CREATE POLICY customers_tenant_isolation ON customers
-    USING (
-        tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid
-    )
-    WITH CHECK (
-        tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid
-    );
+    id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    tenant_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    full_name VARCHAR(200) NOT NULL,
+    phone_e164 VARCHAR(20) NULL,
+    email VARCHAR(255) NULL,
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_customers_tenant_id_id (tenant_id, id),
+    CONSTRAINT fk_customers_tenant_id_tenants FOREIGN KEY (tenant_id) REFERENCES tenants (id) ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 ```
 
 ### 3.4 Connection Pooling & Background Job Safety Rules
-- **PgBouncer Transaction Mode Safe:** Always use `SET LOCAL app.current_tenant_id = $1;` **inside an explicit `BEGIN ... COMMIT` transaction block** — never use session-level `SET` which leaks tenant context across pooled connections!
-- **Unset Variable Fail-Closed:** `NULLIF(..., '')` ensures that if a developer forgets `withTenantTx`, `current_setting(..., true)` evaluates to `NULL`, returning **0 rows** on `SELECT` and failing on `INSERT/UPDATE` instead of returning all tenants' data.
-- **No Unscoped Bulk Jobs:** Background workers (e.g., subscription expiry sweeps, PDF jobs, reminders) fetch pending tenant IDs through a tightly audited **control-plane query role** or dedicated control-plane table, then open an isolated `withTenantTx(tenantId, ...)` per tenant.
-- **Separate Super Admin Read Path:** Routine Super Admin screens query **platform/control-plane tables only** (`tenants`, `subscriptions`, `saas_invoices`, `saas_payments`, `audit_logs`, aggregate counters). They do **not** run unscoped `SELECT * FROM customers` or `SELECT * FROM invoices`.
+- **No Ambient Session State Leakage:** Tenant ID lives solely in SQLAlchemy `session.info["tenant_id"]` per transaction/session — never in MySQL session user variables (`@tenant_id`) that could leak across pooled connections.
+- **Fail-Closed Default:** Any query on a `TenantScopedMixin` model without `tenant_session(tenant_id)` or explicit audited `control_plane_session()` raises `TenantContextMissingError` immediately before hitting MySQL.
+- **Per-Tenant Background Workers:** Expiry sweeps and reminders read pending `tenant_id`s through `control_plane_session()` (control-plane tables only), then open an isolated `tenant_session(tenant_id)` for each tenant's work.
+- **Separate Super Admin Read Path:** Routine Super Admin screens query **control-plane tables only** (`tenants`, `users`, `super_admins`, `subscription_plans`, `plan_entitlements`, `tenant_subscriptions`, `subscription_invoices`, `subscription_payments`, `audit_logs`). They do **not** run unscoped reads against `customers` or `invoices`.
 
 ---
 
-## 4. Table Classification & Logical Data Model
+## 4. Table Classification & Logical Data Model (23 MVP Tables)
 
 ### 4.1 Table Ownership Matrix
 
-| Category | Tables | Has `tenant_id`? | RLS Enabled? | Runtime Access |
+| Category | Tables | Has `tenant_id`? | Isolation Mechanism | Runtime Access |
 | :--- | :--- | :--- | :--- | :--- |
-| **Platform / Control Plane** | `plans`, `plan_entitlements`, `platform_settings`, `saas_webhook_events` | No | No (read-only for tenants on catalog) | Super Admin write; Webhook/Worker scoped write |
-| **Tenant Registry & Auth** | `tenants`, `users`, `refresh_tokens`, `mfa_factors` | `users` has nullable `tenant_id` (`NULL` only for `SUPER_ADMIN`) | Strict policy on `users`/sessions | Auth service + Super Admin (on `tenants`) |
-| **SaaS Billing Plane** | `subscriptions`, `tenant_entitlement_overrides`, `tenant_usage_counters`, `saas_invoices`, `saas_payments` | Yes | Yes (tenant can **read own** only; **never write status/amount**) | Billing service / Webhook / Super Admin |
-| **Studio Data Plane** | `tenant_settings`, `document_sequences`, `customers`, `service_catalog`, `bookings`, `orders`, `order_items`, `file_assets` | Yes (`NOT NULL`) | Yes (`FORCE RLS`) | `STUDIO_OWNER` within own tenant |
-| **Studio Billing Plane** | `invoices`, `invoice_items`, `payments`, `payment_allocations`, `credit_notes`, `print_snapshots` | Yes (`NOT NULL`) | Yes (`FORCE RLS`) | `STUDIO_OWNER` within own tenant; **no hard DELETE on issued records** |
-| **Audit Plane** | `audit_logs` | Nullable (`NULL` for platform events) | Yes (tenant reads filtered subset only) | **Append-only** (`INSERT` only for app role) |
+| **Control Plane (11)** | `tenants`, `users`, `super_admins`, `subscription_plans`, `plan_entitlements`, `tenant_subscriptions`, `subscription_invoices`, `subscription_payments`, `audit_logs`, `refresh_token_families`, `idempotency_keys` | Nullable on `super_admins`/`plans`/`audit_logs`/`idempotency_keys`; `NOT NULL` on `users`/`tenant_subscriptions`/`subscription_invoices`/`subscription_payments` | `control_plane_session()` restricted to auth, billing & `super_admin` services; tenant reads own billing only | `super_admin` / auth / billing services (`audit_logs` append-only) |
+| **Tenant Plane — Studio Ops (10)** | `tenant_settings`, `document_sequences`, `usage_counters`, `customers`, `services`, `bookings`, `booking_items`, `orders`, `order_items`, `invoice_items` | Yes (`NOT NULL`) | `TenantScopedMixin` guards + composite `(tenant_id, id)` FKs + InnoDB `CHECK` | `STUDIO_OWNER` within own tenant |
+| **Tenant Plane — Studio Billing (2)** | `invoices` (incl. `credit_note` type & `print_snapshot_json`), `payments` (incl. `advance`/`refund`/`reversal`) | Yes (`NOT NULL`) | Same guards + composite FKs + **no `DELETE` grant** on issued financial rows | `STUDIO_OWNER` within own tenant |
 
 ### 4.2 High-Level Logical ER Diagram
 
 ```mermaid
 erDiagram
-    TENANTS ||--o| USERS : "has single STUDIO_OWNER (MVP)"
+    TENANTS ||--o| USERS : "single active STUDIO_OWNER (MVP)"
     TENANTS ||--|| TENANT_SETTINGS : configures
-    TENANTS ||--o{ SUBSCRIPTIONS : "SaaS Billing"
-    PLANS ||--o{ PLAN_ENTITLEMENTS : defines
-    PLANS ||--o{ SUBSCRIPTIONS : powers
-    SUBSCRIPTIONS ||--o{ SAAS_INVOICES : generates
-    SAAS_INVOICES ||--o{ SAAS_PAYMENTS : settles
+    TENANTS ||--o{ TENANT_SUBSCRIPTIONS : "SaaS Billing"
+    SUBSCRIPTION_PLANS ||--o{ PLAN_ENTITLEMENTS : defines
+    SUBSCRIPTION_PLANS ||--o{ TENANT_SUBSCRIPTIONS : powers
+    TENANT_SUBSCRIPTIONS ||--o{ SUBSCRIPTION_INVOICES : generates
+    SUBSCRIPTION_INVOICES ||--o{ SUBSCRIPTION_PAYMENTS : settles
 
     TENANTS ||--o{ CUSTOMERS : owns
-    TENANTS ||--o{ SERVICE_CATALOG : offers
+    TENANTS ||--o{ SERVICES : offers
     CUSTOMERS ||--o{ BOOKINGS : schedules
+    BOOKINGS ||--o{ BOOKING_ITEMS : contains
     CUSTOMERS ||--o{ ORDERS : places
+    ORDERS ||--o{ ORDER_ITEMS : contains
     BOOKINGS ||--o{ ORDERS : "optionally spawns"
     CUSTOMERS ||--o{ INVOICES : "Studio Billing"
     BOOKINGS ||--o{ INVOICES : "optionally billed by"
     ORDERS ||--o{ INVOICES : "optionally billed by"
     INVOICES ||--o{ INVOICE_ITEMS : contains
     CUSTOMERS ||--o{ PAYMENTS : pays
-    PAYMENTS ||--o{ PAYMENT_ALLOCATIONS : allocates
-    INVOICES ||--o{ PAYMENT_ALLOCATIONS : reduces_due
+    INVOICES ||--o{ PAYMENTS : "optionally allocates"
 ```
 
 ### 4.3 Critical Schema Conventions
-- **Primary Keys:** UUIDv7 (time-ordered, unguessable, index-friendly) or UUIDv4. Never expose sequential integer IDs.
-- **Single-Owner MVP Constraint:** Enforce with a partial unique index:
+- **Primary Keys:** Canonical lowercase UUIDv4/UUIDv7 strings stored as `CHAR(36) CHARACTER SET ascii COLLATE ascii_bin` (human-readable, unguessable, fixed 36-byte index width). Never expose sequential integer IDs.
+- **Single-Owner MVP Constraint:** MySQL lacks partial unique indexes, so `users` uses a `STORED` generated column + `UNIQUE` index:
   ```sql
-  CREATE UNIQUE INDEX uniq_mvp_single_owner_per_tenant
-      ON users (tenant_id)
-      WHERE role = 'STUDIO_OWNER' AND status <> 'archived';
+  active_owner_tenant_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin
+      GENERATED ALWAYS AS (
+          CASE WHEN role = 'STUDIO_OWNER' AND status <> 'archived' THEN tenant_id ELSE NULL END
+      ) STORED,
+  UNIQUE KEY uq_users_single_active_owner (active_owner_tenant_id)
   ```
-- **Money Representation:** All monetary columns end in `_minor` and use `BIGINT` (e.g., `₹1,250.50` → `125050` with `currency = 'INR'`). Tax rates use basis points (`INT`, e.g., `18%` → `1800`). Quantities use `NUMERIC(12, 3)`.
-- **Timestamps:** `TIMESTAMPTZ` stored in UTC (`created_at`, `updated_at`). Display & "today / overdue / fiscal year" calculations always use `tenant_settings.timezone` (e.g., `Asia/Kolkata`).
+- **Money Representation:** All monetary columns end in `_minor` and use `BIGINT` (e.g., `₹1,250.50` → `125050` paise, `currency = 'INR'`). Tax rates use basis points (`INT`, e.g., `18%` → `1800`). Quantities use `DECIMAL(12, 3)`.
+- **Timestamps:** `DATETIME(6)` stored strictly in **UTC** (`created_at`, `updated_at`). Display & "today / overdue / April–March fiscal year" calculations always use `tenant_settings.timezone` (default `Asia/Kolkata`).
 - **Soft Deletes vs. Immutability:**
-  - Mutable non-financial masters (`customers`, `service_catalog`): `archived_at` soft delete so historical references stay intact.
+  - Mutable non-financial masters (`customers`, `services`, `bookings`, `orders`): `archived_at` soft delete so historical references stay intact.
   - Draft invoices: hard delete allowed.
-  - Issued invoices, credit notes, payments, allocations, SaaS invoices, audit logs: **immutable** (app role has no `DELETE` privilege; updates allowed only on explicit status/snapshot-safe columns or never).
-- **Document Sequence Locking:**
-  `document_sequences(tenant_id, doc_type, series_prefix, fiscal_year, next_value)` uses `SELECT ... FOR UPDATE` inside the invoice-issue transaction so concurrent requests never generate duplicate invoice numbers.
-- **File Storage Isolation:** Object keys follow `tenants/{tenant_id}/{category}/{uuid}.{ext}` in a **private** S3-compatible bucket. Database stores metadata (`id`, `tenant_id`, `object_key`, `mime_type`, `size_bytes`, `sha256`, `category`). Downloads use short-lived signed URLs (`≤ 5 min`).
+  - Issued invoices, credit notes, payments, subscription invoices/payments, `audit_logs`: **immutable** (app DB user lacks `DELETE` privilege; corrections via `void`, `credit_note`, or `refund`/`reversal`).
+- **Document Sequence Locking:** `document_sequences(tenant_id, doc_type, series_prefix, fiscal_year, next_value)` uses `SELECT ... FOR UPDATE` inside the invoice-issue transaction so concurrent requests never generate duplicate April–March FY numbers.
+- **File Storage Isolation:** Studio logo & UPI QR object keys live in `tenant_settings` (`tenants/{tenant_id}/branding/{uuid}.{ext}`) backed by a **private** bucket / local dev dir with short-lived signed URLs (`≤ 5 min`).
 
 ---
 
@@ -195,20 +183,20 @@ sequenceDiagram
     actor Owner as Studio Owner
     participant Web as Studio Web App
     participant API as Auth & Domain API
-    participant DB as PostgreSQL (RLS)
+    participant DB as MySQL 8.0+ (Guarded Session)
 
     Owner->>Web: Enter email + password
     Web->>API: POST /api/v1/auth/login
-    API->>DB: Lookup user by normalized email (auth definer lookup fn)
+    API->>DB: Lookup user by normalized email (control_plane_session)
     API-->>API: Verify Argon2id hash (constant-time) + check tenant active/not hard-banned
-    API->>DB: Create refresh_token session family (SHA-256 hashed)
+    API->>DB: Create refresh_token_families row (SHA-256 hashed)
     API-->>Web: 200 OK { accessToken (15m JWT) } + Set-Cookie: rt (HttpOnly, Secure, SameSite=Lax)
 
     Owner->>Web: Create Booking
     Web->>API: POST /api/v1/bookings (Authorization: Bearer accessToken)
     API-->>API: Verify JWT sig/exp/aud + extract tid, sub, role, sid
     API-->>API: Check tenant writable state + requireEntitlement("bookings") + quota
-    API->>DB: BEGIN -> SET LOCAL app.current_tenant_id = tid -> INSERT booking -> COMMIT
+    API->>DB: tenant_session(tid) -> do_orm_execute + before_flush stamp -> INSERT booking -> COMMIT
     API-->>Web: 201 Created
 
     Note over Web,API: Access Token Expired
@@ -255,18 +243,20 @@ Only a minimal allowlist bypasses JWT auth:
 ### 7.1 Base Path & Domain Separation
 - All routes prefixed with `/api/v1` (breaking changes introduced only under `/api/v2`).
 - Route groups:
-  - `/api/v1/auth/*` — Authentication & session lifecycle
-  - `/api/v1/studio/*` — Tenant profile, branding, tax settings, sequences, logo upload
-  - `/api/v1/customers/*` — Customer CRM-lite
-  - `/api/v1/catalog/*` — Services & packages
-  - `/api/v1/bookings/*` — Shoot bookings & calendar + convert actions
-  - `/api/v1/orders/*` — Production orders & status transitions
-  - `/api/v1/invoices/*` — Studio invoices, issue, void, credit notes, print payloads & PDF
-  - `/api/v1/payments/*` — Studio customer payments, allocations, refunds/reversals, receipts
-  - `/api/v1/dashboard/*` & `/api/v1/reports/*` — Owner KPIs & gated CSV exports
-  - `/api/v1/billing/*` — **SaaS Billing** self-service (own plan, entitlements snapshot, usage, checkout, SaaS invoices)
-  - `/api/v1/admin/*` — **Super Admin** control plane (`SUPER_ADMIN` audience + MFA)
-  - `/api/v1/webhooks/saas/{provider}` — Payment gateway webhooks
+  - `/api/v1/auth/*` — Authentication & session lifecycle (`auth`)
+  - `/api/v1/tenants/*` — Tenant metadata & onboarding hooks (`tenants`)
+  - `/api/v1/settings/*` — Studio profile, branding, GST/tax settings, sequences, logo & UPI QR upload (`settings`)
+  - `/api/v1/customers/*` — Customer CRM-lite (`customers`)
+  - `/api/v1/services/*` — Services, packages & print products (`services`)
+  - `/api/v1/bookings/*` — Shoot bookings & calendar + convert actions (`bookings`)
+  - `/api/v1/orders/*` — Production orders & status transitions (`orders`)
+  - `/api/v1/invoices/*` — Studio invoices, issue, void, credit notes, A4/Thermal print & WeasyPrint PDF (`invoices`)
+  - `/api/v1/payments/*` — Studio customer payments, allocations, refunds/reversals, receipts (`payments`)
+  - `/api/v1/dashboard/*` — Owner KPI widgets (`dashboard`)
+  - `/api/v1/reports/*` — Reports & gated CSV exports (`reports`)
+  - `/api/v1/billing/*` — **SaaS Billing** self-service: plan, entitlements, usage, checkout, SaaS invoices (`subscriptions`)
+  - `/api/v1/admin/*` — **Super Admin** control plane, `SUPER_ADMIN` audience + MFA (`super_admin`)
+  - `/api/v1/webhooks/saas/{provider}` — Payment gateway webhooks, Razorpay-ready (`subscriptions`)
 
 ### 7.2 Standard Envelopes
 
@@ -364,7 +354,7 @@ Only a minimal allowlist bypasses JWT auth:
 
 ### 8.2 Observability Baseline
 - **Structured JSON Logs:** Include `timestamp`, `level`, `service`, `requestId`, `tenantId` (never PII/passwords/tokens), `userId`, `route`, `status`, `latencyMs`, `errorCode`.
-- **Key Operational Alerts:** Elevated `5xx` rate, failed SaaS webhook verification or backlog, RLS unset/policy error (critical P1!), auth reuse detection spikes, DB pool saturation, backup failure.
+- **Key Operational Alerts:** Elevated `5xx` rate, failed SaaS webhook verification or backlog, `TenantContextMissingError` / `CrossTenantViolationError` (critical P1!), auth reuse detection spikes, DB pool saturation, backup failure.
 - **Tracing:** Propagate `X-Request-Id` from edge → API → worker → email logs.
 
 ---
@@ -372,17 +362,22 @@ Only a minimal allowlist bypasses JWT auth:
 ## 9. Scaling & Future Evolution Path
 
 Because MVP enforces `tenant_id`, UUID keys, composite FKs, and modular boundaries:
-- **0–500 tenants:** Single PostgreSQL primary + read replica (for heavy reporting/admin) + PgBouncer + 2 stateless API instances.
-- **500–5,000 tenants:** Partition high-volume append tables (`audit_logs`, `saas_webhook_events`) by month; offload reports to replica; scale PDF workers horizontally.
-- **Enterprise / Phase 2+:** High-compliance tenants can migrate to a dedicated database cell without changing domain code because all DB access goes through `withTenantTx` tenant routing. Future `branch_id` (Multi-Branch) and `permissions[]` (Employees) layer cleanly beneath `tenant_id`.
+- **0–500 tenants:** Single MySQL 8.0+ primary + read replica (for heavy reporting/admin) + 2 stateless API instances.
+- **500–5,000 tenants:** Partition high-volume append tables (`audit_logs`) by month/range; offload reports to replica; scale PDF workers horizontally.
+- **Enterprise / Phase 2+:** High-compliance tenants can migrate to a dedicated DB instance without changing domain code because all DB access goes through `tenant_session(tenant_id)` routing. Future `branch_id` (Multi-Branch) and `permissions[]` (Employees) layer cleanly beneath `tenant_id`.
 
 ---
 
-## 10. Open Architectural Decisions
+## 10. Locked vs. Open Architectural Decisions
 
-1. **Application Stack Selection:** Choose backend framework (e.g., NestJS/TypeScript, Django, or Laravel), frontend framework (e.g., Next.js/React or Vue), and monorepo vs. split repo before Priority 1 starts.
-2. **PDF Engine Choice:** Server-side Playwright/Chromium (pixel-perfect A4 HTML/CSS parity, higher RAM) vs. declarative library (PDFKit/WeasyPrint/React-PDF, lower RAM, fast). *Recommendation: Playwright in a memory-capped sandboxed worker OR WeasyPrint/React-PDF if low-cost single-VPS hosting.*
-3. **Cache & Rate-Limit Store:** Redis (recommended for multi-instance deployment) vs. in-process memory (only acceptable for single-instance pilot).
-4. **Email Verification Gate:** Can unverified owners explore/create drafts immediately, with `email_verified = true` required before issuing real invoices or starting SaaS checkout? *Recommended.*
-5. **Hosting & Object Storage Region:** Choose cloud region matching primary launch market (e.g., `ap-south-1` Mumbai for India DPDP latency/residency) and S3-compatible provider (AWS S3, Cloudflare R2, or MinIO).
-6. **Subdomain Routing:** Is MVP single-domain (`app.photostudioerp.com` with tenant resolved solely from JWT), or per-tenant subdomains (`studio.photostudioerp.com`)? *Recommendation: single app domain for MVP — simpler TLS, CORS, and cookie hygiene.*
+**Locked Decisions (v1.1):**
+- **Monorepo Stack:** Python 3.12+ / FastAPI / Clean Sync SQLAlchemy 2.0 (`psycopg` v3) / Alembic / Pydantic v2 / PostgreSQL 15+ (`FORCE RLS`) + React.js (JavaScript) / Vite / React Router / Axios / Tailwind CSS.
+- **PDF Engine:** **WeasyPrint** (Jinja2 HTML/CSS → PDF, strict custom `url_fetcher` blocking external SSRF) paired with browser `@media print` for fast `58mm`/`80mm` thermal counter receipts.
+- **JWT Algorithm:** Asymmetric **`EdDSA` (Ed25519)** via `PyJWT[crypto]` (`kid`-tagged for rotation; separate `aud` for `photostudio-studio` vs `photostudio-admin`).
+- **Pilot Billing Mode:** Manual NEFT/IMPS/UPI bank-transfer activation + webhook-ready `SaasBillingProvider` (Razorpay-ready).
+
+**Remaining Open Infrastructure Decisions:**
+1. **Cache & Rate-Limit Store:** Redis (recommended for multi-instance production) vs. in-process memory (acceptable only for single-instance closed pilot).
+2. **Email Verification Gate:** Allow unverified owners to explore/create drafts immediately, requiring `email_verified = true` before issuing real invoices or SaaS checkout? *Recommended.*
+3. **Hosting & Object Storage Region:** Recommended India region (`ap-south-1` Mumbai / equivalent) for low latency and DPDP alignment; choose S3, Cloudflare R2, or MinIO for local/pilot.
+4. **Subdomain Routing:** Single domain (`app.photostudioerp.com`, tenant derived solely from JWT — *recommended for MVP*) vs. per-tenant subdomains.

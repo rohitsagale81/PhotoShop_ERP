@@ -4,9 +4,10 @@
 | :--- | :--- |
 | **Product** | PhotoStudio ERP (Studio Admin Portal) |
 | **Document** | `05-mvp-roadmap.md` |
-| **Version** | 1.0 (Draft — Proposed Baseline) |
+| **Version** | 1.1 (Tech Stack Locked — India-First MVP Baseline) |
 | **Scope** | 12 MVP Priorities Only (Zero Phase 2+ Modules) |
-| **Companion Docs** | [01-product-prd.md](01-product-prd.md), [02-multi-tenant-architecture.md](02-multi-tenant-architecture.md), [03-subscription-entitlements.md](03-subscription-entitlements.md), [04-security-compliance.md](04-security-compliance.md) |
+| **Locked Stack** | Python 3.12+ / FastAPI / Sync SQLAlchemy 2.0 / PostgreSQL 15+ RLS + React (JS) / Vite / Tailwind |
+| **Companion Docs** | [01-product-prd.md](01-product-prd.md), [02-multi-tenant-architecture.md](02-multi-tenant-architecture.md), [03-subscription-entitlements.md](03-subscription-entitlements.md), [04-security-compliance.md](04-security-compliance.md), [06-folder-structure-and-conventions.md](06-folder-structure-and-conventions.md) |
 
 > **Roadmap Assumption Notice:** Because the original numbered list of "12 MVP priorities" was not stored in the workspace, this roadmap sequences the 12 core MVP priorities inferred directly from the PRD scope rules. Reorder or rename items if your existing spreadsheet uses a slightly different order before coding begins.
 
@@ -107,7 +108,7 @@ flowchart LR
 - [ ] Provision PostgreSQL roles (`migration_owner` vs. `app_runtime` non-superuser, `NOBYPASSRLS`).
 - [ ] Create base schema: `tenants`, `users` (with partial unique index enforcing single active `STUDIO_OWNER` per tenant), `refresh_tokens`, `mfa_factors`, `audit_logs` (append-only grants).
 - [ ] Implement `withTenantTx(ctx, fn)` wrapper using transaction-local `SET LOCAL app.current_tenant_id`.
-- [ ] Implement JWT (`EdDSA`/`RS256`, `kid` rotation, 15m studio / 10m admin, separate `aud`) + SHA-256 hashed opaque refresh token HttpOnly cookie rotation + reuse family revocation.
+- [ ] Implement JWT (`EdDSA` Ed25519 via `PyJWT[crypto]`, `kid` rotation, 15m studio / 10m admin, separate `aud`) + SHA-256 hashed opaque refresh token HttpOnly cookie rotation + reuse family revocation.
 - [ ] Implement CSRF Origin + header guard on cookie auth endpoints; Argon2id hashing; generic auth errors; rate limits on `/auth/*`.
 - [ ] Implement atomic `POST /api/v1/auth/register` (tenant + owner + default settings + sequences + audit log), email verification, forgot/reset password, logout, logout-all.
 - [ ] Implement separate `/api/v1/admin/auth/login` with mandatory TOTP MFA enrollment/verify.
@@ -370,6 +371,10 @@ Do **not** schedule these until MVP achieves stable retention and billing across
 
 ## 7. Open Roadmap Decisions
 
+**Locked (v1.1):**
+- **Tech Stack & Monorepo Layout:** Locked per [06-folder-structure-and-conventions.md](06-folder-structure-and-conventions.md) (FastAPI + React JS + PostgreSQL 15+ RLS + WeasyPrint).
+- **Pilot Launch Mode:** Closed beta with **manual NEFT/IMPS/UPI bank-transfer SaaS activation** first + **Razorpay-ready** webhook interface.
+
+**Remaining Open Decisions:**
 1. **Original 12-Priority Mapping:** Confirm whether this P1–P12 ordering matches your internal plan or if any item should be swapped/merged (e.g., bundling P4 Settings with P1, or promoting a standalone Notifications item).
 2. **Target Timeline & Team Size:** Solo developer vs. 2–3 person team (determines week-by-week sprint estimates).
-3. **Pilot Launch Mode:** Closed beta with manual bank-transfer SaaS activation first (fastest to ship!) vs. full Razorpay/Stripe live checkout required before first pilot studio.

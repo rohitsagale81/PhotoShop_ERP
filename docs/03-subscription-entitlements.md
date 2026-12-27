@@ -4,11 +4,11 @@
 | :--- | :--- |
 | **Product** | PhotoStudio ERP (Studio Admin Portal) |
 | **Document** | `03-subscription-entitlements.md` |
-| **Version** | 1.0 (Draft — Proposed Baseline) |
-| **Status** | Ready for Commercial & Technical Review |
+| **Version** | 1.1 (Tech Stack Locked — India-First MVP Baseline) |
+| **Status** | Pilot Mode Locked (Manual Bank Transfer + Razorpay-Ready) |
 | **Rule** | **100% Backend-Enforced; Studio Billing ≠ SaaS Billing** |
 
-> **Commercial Baseline Notice:** Plan pricing, exact monthly caps, trial days, and grace durations below are **proposed MVP defaults** clearly marked as configurable database values. Confirm exact INR/USD pricing and feature splits in [Section 8](#8-open-commercial--billing-decisions) before launch. **No Phase 2+ modules** (Projects, Quotations, Expenses, Employees, Inventory, Multi-Branch, Marketing, AI, Shopify) are included in any tier below.
+> **Commercial Baseline Notice:** **India-first** currency (`INR`, integer paise), **April–March FY** numbering, and **Pilot Billing Mode** (manual NEFT/IMPS/UPI activation + Razorpay-ready webhook interface) are locked. Exact plan pricing, monthly caps, trial days, and grace durations remain configurable database values pending sign-off in [Section 8](#8-open-commercial--billing-decisions). **No Phase 2+ modules** are included in any tier below.
 
 ---
 
@@ -20,7 +20,7 @@
 | **Purpose** | Access rights, plan tier, usage quotas, platform revenue | Photography shoots, albums, prints, studio revenue |
 | **Tables** | `plans`, `plan_entitlements`, `subscriptions`, `tenant_entitlement_overrides`, `tenant_usage_counters`, `saas_invoices`, `saas_payments`, `saas_webhook_events` | `invoices`, `invoice_items`, `payments`, `payment_allocations`, `credit_notes`, `print_snapshots` |
 | **Numbering Series** | Platform-global (e.g., `SAAS-2026-0001`) | Per-tenant isolated (e.g., `INV/2026-27/0001`) |
-| **Payment Collection** | Automated gateway (e.g., Razorpay/Stripe) + manual offline Super Admin activation | Offline/external capture logged manually by owner (Cash, UPI, Card, Bank) |
+| **Payment Collection** | Pilot: Manual NEFT/IMPS/UPI activation by Super Admin; Gateway-ready (Razorpay) | Offline/external capture logged manually by owner (Cash, UPI, Card, Bank) |
 | **Tax Identity** | SaaS Platform legal entity & tax ID | Each Studio's own legal entity & tax ID |
 | **API Prefix** | `/api/v1/billing/*`, `/api/v1/admin/*`, `/api/v1/webhooks/saas/*` | `/api/v1/invoices/*`, `/api/v1/payments/*` |
 | **Effect on Login/Access** | Directly controls subscription state & backend entitlements | Never affects SaaS subscription access |
@@ -36,8 +36,8 @@ Only **MVP modules** map to plans. Every tier gets core security, tenant isolati
 | `dashboard_basic` | boolean | Yes | Yes | Yes | `/dashboard/summary` |
 | `customers` | boolean | Yes | Yes | Yes | `/customers/*` |
 | `max_customers` | limit | `300` | `2,500` | `25,000` (soft unlimited fair-use) | `POST /customers` |
-| `services_catalog` | boolean | Yes | Yes | Yes | `/catalog/*` |
-| `max_catalog_items` | limit | `50` | `250` | `1,000` | `POST /catalog` |
+| `services_catalog` | boolean | Yes | Yes | Yes | `/api/v1/services/*` |
+| `max_catalog_items` | limit | `50` | `250` | `1,000` | `POST /api/v1/services` |
 | `bookings` | boolean | Yes | Yes | Yes | `/bookings/*` |
 | `max_monthly_bookings` | limit | `50 / mo` | `300 / mo` | `Unlimited (-1)` | `POST /bookings` |
 | `orders` | boolean | Yes | Yes | Yes | `/orders/*` |
@@ -188,11 +188,12 @@ Use **`403 Forbidden`** consistently with structured machine-readable codes (wid
 | :--- | :--- | :--- |
 | `ENTITLEMENT_NOT_IN_PLAN` | Boolean feature is `false` for tenant plan | Show contextual upgrade prompt (never silently fail) |
 | `QUOTA_EXCEEDED` | Action would exceed numeric plan cap | Show usage bar (`75/75`) + Upgrade CTA |
-| `SUBSCRIPTION_READ_ONLY` | Expired subscription trying to create/update studio data | Show persistent banner + Renew button |
-| `TENANT_SUSPENDED` | Tenant suspended by platform or beyond read-only window | Redirect to Account Suspended / Contact Support & Pay screen |
+| `SUBSCRIPTION_READ_ONLY` | `grace_period` subscription attempting create/update/delete studio mutations | Show persistent banner + Renew button |
+| `SUBSCRIPTION_INACTIVE` | `expired` or `cancelled` subscription hitting non-billing routes | Redirect to Renewal / Billing screen |
+| `TENANT_SUSPENDED` | `suspended` tenant or subscription hitting non-billing routes | Redirect to Account Suspended / Contact Support screen |
 
 ### 4.6 Frontend Hydration Rule
-`GET /api/v1/billing/entitlements` returns the tenant's effective `{ status, planCode, features, limits, usage, periodEndsAt, graceEndsAt }` so the UI can show clean badges, lock icons, usage meters, and upgrade prompts. **The client never sends plan/feature flags back to the API, and hiding a button never substitutes for a backend guard.**
+`GET /api/v1/subscriptions/current` (and `GET /api/v1/auth/me`) returns the tenant's effective `{ status, planCode, entitlements, usage, trialEndsAt, currentPeriodEnd, graceEndsAt }` so the UI can show clean badges, lock icons, usage meters, and upgrade prompts. **The client never sends plan/feature flags back to the API, and hiding a button never substitutes for a backend guard.**
 
 ---
 
@@ -226,25 +227,25 @@ stateDiagram-v2
     Active --> Suspended: "Manual Super Admin suspension (policy/abuse)"
 ```
 
-### 5.2 Access Matrix by Lifecycle State
+### 5.2 Access Matrix by Lifecycle State (Aligned with `guards.py`)
 
-| Action | Trialing | Active | Past Due | Grace Period (7d) | Expired / Read-Only (30d) | Suspended | Cancelled |
+| Action | Trialing | Active | Past Due | Grace Period (Read-Only) | Expired | Cancelled | Suspended |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| Login to Studio Portal | Yes | Yes | Yes | Yes | Yes | **Limited** (billing/support screen only) | Yes (read-only + resubscribe) |
-| Read Customers / Bookings / Orders / Invoices | Yes | Yes | Yes | Yes | Yes | No | Yes (within retention) |
-| View / Reprint Historical Issued Invoices | Yes | Yes | Yes | Yes | Yes (A4 read-only compliance) | Request support export | Yes |
-| Export Own Data (CSV/PDF per plan) | Per plan | Per plan | Per plan | Per plan | **Yes (basic data portability)** | No | **Yes (30d)** |
-| Create/Edit Bookings, Orders, Invoices, Payments | Yes | Yes | Yes | Yes *(with prominent warning banner)* | **Blocked (`403 SUBSCRIPTION_READ_ONLY`)** | **Blocked (`403 TENANT_SUSPENDED`)** | **Blocked** |
-| Access `/billing/*` & Pay to Renew | Yes | Yes | Yes | Yes | **Yes** | **Yes (if payment suspension)** | **Yes** |
-| Super Admin Manual Override / Reactivation | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
+| Login / `GET /api/v1/auth/me` | Yes | Yes | Yes | Yes | Yes (billing access) | Yes (billing access) | Limited (login blocked if tenant suspended) |
+| Read Studio Data (`GET`/`HEAD`/`OPTIONS`) | Yes | Yes | Yes | **Yes** | **Blocked (`403 SUBSCRIPTION_INACTIVE`)** | **Blocked (`403 SUBSCRIPTION_INACTIVE`)** | **Blocked (`403 TENANT_SUSPENDED`)** |
+| Create/Edit/Delete Studio Data | Yes | Yes | Yes | **Blocked (`403 SUBSCRIPTION_READ_ONLY`)** | **Blocked (`403 SUBSCRIPTION_INACTIVE`)** | **Blocked (`403 SUBSCRIPTION_INACTIVE`)** | **Blocked (`403 TENANT_SUSPENDED`)** |
+| Access `/api/v1/subscriptions/*` & Renewal Requests | Yes | Yes | Yes | Yes | **Yes** | **Yes** | Admin reactivation required |
+| Super Admin Manual Reactivation / Override | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
+
+> **Implementation Alignment Note:** `backend/app/modules/subscriptions/guards.py` strictly enforces this table (`trialing`/`active`/`past_due` writable; `grace_period` read-only with `403 SUBSCRIPTION_READ_ONLY`; `expired`/`cancelled` blocked with `403 SUBSCRIPTION_INACTIVE`; `suspended` blocked with `403 TENANT_SUSPENDED`). Routes explicitly handling historical tax-invoice print compliance can opt in via `allow_when_inactive=True` when implemented in P10.
 
 ### 5.3 Proposed Default Durations & Reminder Schedule
-*(All values stored in `platform_settings`, never hard-coded.)*
-- **Free Trial:** `14 days` (no credit card required for MVP frictionless signup; anti-abuse phone/email verification + single trial per verified email/phone).
-- **Past Due / Auto-Retry Window:** `3 days` (for card/mandate recurring plans; gateway retries at Day 0, Day 1, Day 3).
-- **Grace Period:** `7 days` after `current_period_end` (full studio usability preserved so a busy weekend wedding shoot is never interrupted by a lapsed card; persistent red/amber banner shown).
-- **Expired (Read-Only):** `30 days` after `grace_ends_at` (read/print/export allowed; writes blocked).
-- **Suspended:** After `30 days` expired (API blocks studio data access until settled; **data is retained safely**).
+*(All values stored in config/`platform_settings`, never hard-coded.)*
+- **Free Trial:** `14 days` (no credit card required for MVP frictionless signup; defensive clock check immediately treats lapsed trials as `expired`).
+- **Past Due / Auto-Retry Window:** `3 days` (writable while payment gateway retries at Day 0, Day 1, Day 3).
+- **Grace Period:** `7 days` after `current_period_end` (**read-only**: existing data readable; mutations return `403 SUBSCRIPTION_READ_ONLY`; persistent renewal banner shown).
+- **Expired / Cancelled:** Access to studio operational routes is blocked (`403 SUBSCRIPTION_INACTIVE`) while `/api/v1/subscriptions/*` stays open for renewal; **data is retained safely**.
+- **Suspended:** Blocked (`403 TENANT_SUSPENDED`) until Super Admin reactivates or payment is verified; **data is retained safely**.
 - **Retention & Archival Policy:** Never silently delete tenant financial data on expiry! Archive inactive tenants after configurable retention (e.g., `180 days`–`1 year` notice series, subject to statutory tax compliance & privacy law).
 - **Automated Reminders (Email + In-App Banner):**
   - Trial: `T-7`, `T-3`, `T-1`, `T+0 (Trial Ended)`
@@ -256,11 +257,11 @@ stateDiagram-v2
 
 ## 6. SaaS Billing Lifecycle
 
-### 6.1 Gateway-Agnostic Adapter Pattern
-Wrap payment gateway integration behind an internal interface (`SaasBillingProvider`: `createCustomer`, `createCheckoutSession`, `verifyWebhookSignature`, `parseWebhookEvent`, `cancelSubscription`, `issueRefund`).
-- **India Launch Default:** Razorpay Subscriptions / Payment Links (UPI Autopay, Cards, Netbanking).
-- **Global Option:** Stripe Billing (Checkout, Customer Portal, Smart Retries).
-- **Early-Stage B2B Essential — Manual Offline Activation:** Super Admin can record an offline NEFT/UPI/bank transfer SaaS payment (`payment_mode = 'bank_transfer'`, mandatory bank UTR ref, date, amount) which atomically marks `saas_invoice` paid, extends `current_period_end`, writes `audit_logs`, and invalidates entitlement cache.
+### 6.1 Gateway-Agnostic Adapter Pattern (Pilot: Manual + Razorpay-Ready)
+Wrap payment gateway integration behind a Python protocol/ABC (`SaasBillingProvider`: `create_customer`, `create_checkout_session`, `verify_webhook_signature`, `parse_webhook_event`, `cancel_subscription`, `issue_refund`).
+- **Pilot Mode (Locked — Launch First):** **Manual NEFT/IMPS/UPI bank-transfer activation.** Super Admin records an offline SaaS payment (`payment_mode = 'bank_transfer'`, mandatory bank UTR ref, date, INR paise amount) which atomically marks `saas_invoice` paid, extends `current_period_end`, writes `audit_logs`, and invalidates the entitlement cache.
+- **Automated Gateway Target (Razorpay-Ready):** Adapter slot (`razorpay_adapter`) targets **Razorpay** Subscriptions / Payment Links (UPI Autopay, Cards, Netbanking) once pilot transitions to self-service online checkout. Webhook route `/api/v1/webhooks/saas/razorpay` implements raw-body HMAC-SHA256 verification and idempotent event persistence from day one.
+- **Future Global Option:** Alternative adapters (e.g., Stripe) can plug into the same `SaasBillingProvider` interface without modifying domain code.
 
 ### 6.2 Webhook Reliability & Security Rules
 1. Verify HMAC signature against the **raw HTTP request body** before JSON parsing.
@@ -298,10 +299,14 @@ Before launching Priority 2, automated tests must verify:
 
 ## 8. Open Commercial & Billing Decisions
 
-1. **Exact Pricing & Annual Discount:** Confirm monthly/yearly INR (and/or USD) prices for Basic, Advanced, and Premium (e.g., 2 months free on yearly).
+**Locked (v1.1):**
+- **Currency & FY:** India-first (`INR` / paise), platform SaaS invoices use April–March FY numbering (e.g., `SAAS/2026-27/0001`).
+- **Pilot Mode:** Manual NEFT/IMPS/UPI bank-transfer activation + webhook-ready **Razorpay** adapter interface.
+
+**Remaining Open Decisions:**
+1. **Exact Pricing & Annual Discount:** Confirm monthly/yearly INR prices for Basic, Advanced, and Premium (e.g., 2 months free on yearly).
 2. **Trial Tier Selection:** Should the 14-day free trial grant **Advanced** features (higher conversion via "aha moment" with thermal/PDF) or **Basic** features (simpler expectations)? *Recommendation: Trial on Advanced caps or limited-volume Advanced, clearly showing what Basic drops.*
 3. **Thermal Print & PDF Tier Placement:** Confirm whether **58mm/80mm Thermal Print** belongs in **Basic** (if targeting small passport/print shops as Basic customers) or **Advanced** (as proposed above to drive upgrades).
-4. **Monthly Quota Reset Basis:** Calendar month in tenant timezone (proposed) vs. subscription billing anniversary cycle.
+4. **Monthly Quota Reset Basis:** Calendar month in `Asia/Kolkata` / tenant timezone (proposed) vs. subscription billing anniversary cycle.
 5. **Proration Approach for Mid-Cycle Upgrades:** Prorated difference via gateway vs. full new cycle minus unused credit.
-6. **Primary SaaS Payment Gateway:** Razorpay (India/UPI Autopay) vs. Stripe (global) vs. manual bank transfer only during initial closed pilot!
-7. **Auto-Renewal vs. Prepaid Invoice:** India SMB studios often prefer **manual prepaid UPI renewal** over recurring e-mandates — ensure prepaid renewal links work cleanly alongside optional autopay.
+6. **Auto-Renewal vs. Prepaid Invoice (Post-Pilot Razorpay):** Prepaid UPI renewal links vs. UPI Autopay recurring e-mandates.

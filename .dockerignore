@@ -1,0 +1,22 @@
+# ==============================================================================
+# PhotoStudio ERP — Root .dockerignore
+# Prevents secrets, virtualenvs, node_modules, and caches from entering build contexts.
+# ==============================================================================
+.git
+.gitignore
+.env
+**/.env
+*.pem
+*.key
+**/*.pem
+**/*.key
+backend/.venv
+backend/.pytest_cache
+backend/storage
+frontend/node_modules
+frontend/dist
+**/__pycache__
+**/*.pyc
+**/*.pyo
+docs
+*.log

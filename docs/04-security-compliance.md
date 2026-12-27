@@ -4,8 +4,10 @@
 | :--- | :--- |
 | **Product** | PhotoStudio ERP (Studio Admin Portal) |
 | **Document** | `04-security-compliance.md` |
-| **Version** | 1.0 (Draft — Proposed Baseline) |
+| **Version** | 1.2 (MySQL 8.0+ InnoDB Migration) |
 | **Status** | Mandatory Engineering Standard |
+| **Database** | MySQL 8.0+ (InnoDB, `utf8mb4_unicode_ci`) — No Native RLS |
+| **Auth Libraries** | `argon2-cffi` (Argon2id), `PyJWT[crypto]` (`EdDSA` Ed25519), HttpOnly Rotated Cookies |
 | **Scope** | MVP Multi-Tenant SaaS (OWASP ASVS Level 2 Inspired) |
 
 > **Legal Disclaimer:** Compliance references below (e.g., India DPDP Act 2023, GDPR-aligned privacy controls, tax-invoice retention) establish technical baselines only. Confirm statutory retention periods, privacy notices, Terms of Service, and GST/tax rules with qualified legal/tax counsel before accepting paying customers.
@@ -16,8 +18,8 @@
 
 | # | Threat | Impact | Primary Mitigation | Verification |
 | :--- | :--- | :--- | :--- | :--- |
-| T1 | **Cross-Tenant IDOR / Data Leak** | Critical (loss of customer trust/legal) | JWT-derived `tenant_id` + `FORCE RLS` + composite FKs + `404` on foreign ID | Automated cross-tenant integration suite |
-| T2 | **Tenant Spoofing via Headers/Body** | Critical | Strict DTO allowlists; ignore client `tenant_id`; `SET LOCAL` inside tx | Negative fuzzing tests on all write routes |
+| T1 | **Cross-Tenant IDOR / Data Leak** | Critical (loss of customer trust/legal) | JWT-derived `tenant_id` + SQLAlchemy `do_orm_execute`/`before_flush` guards + composite `(tenant_id, id)` FKs + `404` on foreign ID | Automated cross-tenant & guard test suite |
+| T2 | **Tenant Spoofing via Headers/Body** | Critical | Strict DTO allowlists (`extra="forbid"`); ignore client `tenant_id`; `tenant_session(tid)` fails closed | Negative fuzzing tests on all write routes |
 | T3 | **Token Theft / Replay** | High | 15m JWT + single-use rotated HttpOnly refresh cookie + reuse family revocation | Auth rotation & reuse tests |
 | T4 | **Entitlement / Quota Bypass** | High (revenue loss) | Backend policy guard on every route + locked atomic quota counters | Direct `curl` bypass + concurrency tests |
 | T5 | **Privilege Escalation (Owner → Admin)** | Critical | Separate `aud` claim, separate `/admin` route plane, mandatory admin MFA | Cross-audience JWT rejection tests |
@@ -37,7 +39,7 @@
 - **No Account Enumeration:** Login and forgot-password endpoints always return generic messages (`"Invalid email or password"`, `"If an account exists, a reset link has been sent"`) with roughly constant response time (dummy hash verify when user not found).
 
 ### 2.2 JWT Access Token Specification
-- **Signing Algorithm:** Asymmetric **`EdDSA` (Ed25519)** or **`RS256`** (private key only in Auth module; public key for verification & zero-downtime `kid` key rotation). **Strictly allowlist accepted algorithm** — reject `alg: none` and HMAC/RSA confusion.
+- **Signing Algorithm:** Asymmetric **`EdDSA` (Ed25519)** standardized via `PyJWT[crypto]` (private key only in Auth module; public key for verification & zero-downtime `kid` key rotation; `RS256` noted only as optional fallback if a future external JWKS consumer requires RSA). **Strictly allowlist accepted algorithm** — reject `alg: none` and HMAC/asymmetric confusion.
 - **Lifetime:** `15 minutes` for `STUDIO_OWNER`; `10 minutes` for `SUPER_ADMIN`.
 - **Minimal Claims (No PII / No Emails / No Full Entitlements Inside JWT):**
   ```json
@@ -91,9 +93,9 @@ Because refresh/logout endpoints rely on HttpOnly cookies:
 ### 3.1 Forbidden Anti-Patterns (PR Review Rejection Criteria)
 - Reading `tenantId` / `studioId` from `req.body`, `req.query`, `req.params`, or client header `X-Tenant-Id`.
 - Writing raw string-concatenated SQL or dynamic `ORDER BY` without allowlist.
-- Querying tenant tables outside the `withTenantTx(ctx, ...)` wrapper.
-- Using a PostgreSQL superuser or table-owner role in the application runtime connection string.
-- Using session-level `SET app.current_tenant_id` instead of transaction-scoped `SET LOCAL`.
+- Querying tenant tables outside `tenant_session(tenant_id)` (or using `control_plane_session()` inside tenant endpoints).
+- Running production FastAPI with the MySQL `root` user (local dev only — production MUST use a dedicated least-privilege `app_runtime` MySQL user with no `DROP`/`ALTER`/`GRANT` and no `DELETE` on financial/audit tables).
+- Storing tenant context in MySQL session variables (`@tenant_id`) that can leak across pooled connections.
 - Creating cache keys without `tenant_id` prefix (e.g., `cache.get("dashboard")` instead of `cache.get("t:${tid}:dashboard")`).
 - Returning `403 Forbidden` when another tenant's resource UUID is requested (return **`404 Not Found`** to prevent UUID existence probing!).
 
@@ -105,12 +107,13 @@ Every write endpoint binds through a strict schema validator (`additionalPropert
 - `created_by_user_id`, `created_at`, `updated_at`, `version` (only passed as `expectedVersion` precondition)
 
 ### 3.3 Mandatory Automated Isolation Test Suite
-Every tenant-scoped domain module (`customers`, `catalog`, `bookings`, `orders`, `invoices`, `payments`, `files`, `reports`, `audit`) MUST ship with tests using **Tenant A** and **Tenant B**:
+Every tenant-scoped domain module (`customers`, `services`, `bookings`, `orders`, `invoices`, `payments`, `settings`, `reports`, `tenants`) MUST ship with tests using **Tenant A** and **Tenant B**:
 1. Tenant A creates Resource X → Tenant B sends `GET/PATCH/DELETE` with X's ID → must return `404`.
 2. Tenant A sends `POST` with `{ "tenantId": tenantB.id }` or header `X-Tenant-Id: tenantB.id` → must either fail `400` or strictly save under Tenant A.
 3. Tenant A tries linking a Booking/Order/Invoice to Tenant B's `customer_id` → rejected (`404` and blocked at DB layer by composite FK).
 4. List/search/report/CSV export as Tenant A never includes any substring or count from Tenant B.
-5. Unset `app.current_tenant_id` query via `app_runtime` DB role returns `0` rows (fail-closed RLS proof).
+5. Querying a `TenantScopedMixin` model without `tenant_session(tenant_id)` raises `TenantContextMissingError` (fail-closed ORM guard proof).
+6. Raw/unscoped attempt to link Tenant A's `invoice` to Tenant B's `customer_id` is rejected at the MySQL InnoDB layer by composite FK `(tenant_id, customer_id)`.
 
 ---
 
@@ -121,7 +124,7 @@ Every tenant-scoped domain module (`customers`, `catalog`, `bookings`, `orders`,
 | Route Plane | `UNAUTHENTICATED` | `STUDIO_OWNER` | `SUPER_ADMIN` | `SYSTEM_WEBHOOK` |
 | :--- | :--- | :--- | :--- | :--- |
 | Public Auth / Plans / Health | Allow (rate-limited) | Allow | Allow | N/A |
-| `/api/v1/studio`, `/customers`, `/catalog`, `/bookings`, `/orders`, `/invoices`, `/payments`, `/reports`, `/files` | Deny (`401`) | Own `tenant_id` + Entitlement Guard | **Deny (`403`)** | Deny |
+| `/api/v1/settings`, `/customers`, `/services`, `/bookings`, `/orders`, `/invoices`, `/payments`, `/dashboard`, `/reports` | Deny (`401`) | Own `tenant_id` + Entitlement Guard | **Deny (`403`)** | Deny |
 | `/api/v1/billing/*` (SaaS Self-Service) | Deny (`401`) | Own `tenant_id` (always reachable) | **Deny (`403`)** | Deny |
 | `/api/v1/admin/*` (Platform Control Plane) | Deny (`401`) | **Deny (`403` + wrong `aud`)** | Allow (MFA verified) | Deny |
 | `/api/v1/webhooks/saas/:provider` | Deny unless valid HMAC | Deny | Deny | Allow (HMAC verified) |
@@ -206,14 +209,14 @@ Internally define permission strings (e.g., `bookings:write`, `invoices:issue`, 
 | Tier | Examples | Controls |
 | :--- | :--- | :--- |
 | **Public** | Marketing plan pricing, static app assets | CDN, integrity headers |
-| **Internal** | Service catalog labels, anonymized counts | Standard auth + RLS |
-| **Confidential / PII** | Owner email/phone, Customer name/phone/email/address/tax ID, booking event venue/dates | TLS + encryption at rest + RLS + masked in app logs + access audited on bulk export |
+| **Internal** | Service catalog labels, anonymized counts | Standard auth + tenant guard |
+| **Confidential / PII** | Owner email/phone, Customer name/phone/email/address/tax ID, booking event venue/dates | TLS + encryption at rest + tenant guard/FKs + masked in app logs + access audited on bulk export |
 | **Restricted / Financial & Secrets** | Issued invoices, payment ledger, password hashes, MFA secrets, JWT private keys, gateway keys, webhook secrets | KMS/Secret Manager, Argon2id/AES-256, immutable DB grants, zero log exposure |
 
 ### 7.2 Encryption, Backups & Recovery
-- **In Transit:** TLS 1.2+/1.3 for external traffic and DB/Redis connections (`sslmode=require` / `verify-full`).
-- **At Rest:** Managed PostgreSQL AES-256 disk encryption + encrypted backups + object storage server-side encryption (SSE-S3 / SSE-KMS).
-- **Backup & Restore:** Automated daily full snapshots + continuous WAL/PITR (`RPO ≤ 15 min`, `RTO ≤ 2 hours`). Backups stored in a separate failure domain/account bucket with immutability/object-lock if supported. **Quarterly test restore drill** verified before calling backups reliable.
+- **In Transit:** TLS 1.2+/1.3 for external traffic and DB/Redis connections (`ssl_ca` / TLS enabled on MySQL in staging & prod).
+- **At Rest:** Managed MySQL InnoDB AES-256 disk/tablespace encryption + encrypted backups + object storage server-side encryption (SSE-S3 / SSE-KMS).
+- **Backup & Restore:** Automated daily full snapshots (`mysqldump --single-transaction` / managed snapshot) + binary log (binlog) PITR (`RPO ≤ 15 min`, `RTO ≤ 2 hours`). Backups stored in a separate failure domain/account bucket with immutability/object-lock if supported. **Quarterly test restore drill** verified before calling backups reliable.
 - **Zero Prod Data in Non-Prod:** Dev and staging environments use **synthetic/seeded data only** — never dump production PII onto developer laptops.
 
 ### 7.3 Privacy Lifecycle (DPDP Act 2023 / GDPR-Aligned)
@@ -238,10 +241,10 @@ Internally define permission strings (e.g., `bookings:write`, `invoices:issue`, 
 
 ### 8.2 Print & PDF Generation Security (XSS & SSRF Prevention)
 - **HTML Template Escaping:** Auto-escape **every** dynamic field (customer name, notes, address, invoice item description) when rendering A4/Thermal HTML or PDF templates. Zero raw HTML interpolation!
-- **No Arbitrary Network Fetches (SSRF Defense):** If using headless Chromium/Playwright for PDF generation:
-  - Block outbound requests to private/loopback/metadata IPs (`127.0.0.0/8`, `10.0.0.0/8`, `169.254.169.254`, `192.168.0.0/16`).
-  - Inline validated logo/QR as local verified bytes/data URI loaded by the server from our private bucket — never let user-supplied URLs render inside `<img src>`.
-  - Run renderer in a sandboxed non-root process with CPU/RAM/timeout (`≤ 10s`) limits.
+- **No Arbitrary Network Fetches (SSRF Defense — WeasyPrint):**
+  - Attach a **strict custom `url_fetcher`** to WeasyPrint that **blocks all outbound `http://`, `https://`, `ftp://`, and arbitrary `file://` requests** (mitigating SSRF to `127.0.0.1`, RFC1918 networks, and cloud metadata `169.254.169.254`).
+  - Inline server-verified logo and UPI QR bytes as validated `data:image/...;base64,...` URIs loaded strictly from our private storage bucket — never render user-supplied URLs in `<img src>`.
+  - Execute PDF generation with bounded timeout (`≤ 10s`), memory limits, and sanitized Jinja2 autoescaping (`autoescape=True`).
 - **CSV Formula Injection Defense:** On CSV exports, prefix cells starting with `=`, `+`, `-`, `@`, `\t`, or `\r` with a leading single quote (`'`) so Excel/Sheets cannot execute attacker-crafted customer names as formulas!
 
 ---
@@ -264,15 +267,15 @@ Internally define permission strings (e.g., `bookings:write`, `invoices:issue`, 
   - Secret scanning (`gitleaks` / `trufflehog`)
   - Dependency vulnerability scan (`npm audit` / `osv-scanner` / Dependabot)
   - SAST linter rules (flag raw SQL, `dangerouslySetInnerHTML`, hardcoded secrets)
-  - Cross-tenant RLS & entitlement automated test suite
+  - Cross-tenant ORM guard, composite FK & entitlement automated test suite
 - Run production containers as **non-root user**, minimal base image (slim/distroless), pinned versions, read-only filesystem where possible.
 
 ---
 
 ## 10. Pre-Launch Security Checklist
 
-- [ ] `app_runtime` DB role verified non-superuser, `NOBYPASSRLS`, no `DELETE` on financial/audit tables.
-- [ ] All tenant-scoped tables verified to have `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY` + composite FKs.
+- [ ] Production MySQL `app_runtime` user verified non-`root`, least-privilege, no `DELETE` on financial/audit tables.
+- [ ] All tenant-plane tables verified to have `tenant_id NOT NULL`, `UNIQUE (tenant_id, id)`, composite FKs, and InnoDB `CHECK` constraints.
 - [ ] Automated CI check fails if any non-public API route lacks explicit role + entitlement policy.
 - [ ] Cross-tenant A-vs-B negative integration tests pass 100%.
 - [ ] Refresh token reuse revokes entire session family and emits audit event.

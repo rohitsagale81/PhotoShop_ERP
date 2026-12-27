@@ -4,12 +4,13 @@
 | :--- | :--- |
 | **Product** | PhotoStudio ERP (Studio Admin Portal) |
 | **Document** | `01-product-prd.md` |
-| **Version** | 1.0 (Draft — Proposed Baseline) |
-| **Status** | Ready for Architect & Founder Review |
+| **Version** | 1.1 (Tech Stack Locked — India-First MVP Baseline) |
+| **Status** | Stack Locked — Ready for Prompt 3 (DB Schema & RLS) |
 | **Scope** | MVP Only (Phase 2+ Explicitly Deferred) |
+| **Target Market** | India-First (INR, GST, April–March FY, UPI QR) with Configurable Tax |
 | **Last Updated** | 2026-12-26 |
 
-> **Baseline Assumptions Notice:** Because no prior planning file, pricing sheet, or target-region brief exists in this workspace, this PRD establishes a **proposed production baseline** for Indian/global SMB photography studios (mentioning GST/UPI examples alongside generic tax/payment abstractions). All inferred choices — including the exact 12 MVP priorities, plan limits, and regional tax defaults — are consolidated as open decisions in [Section 9](#9-open-product-decisions--assumptions).
+> **Locked Baseline Notice:** The technology stack, **India-first** default market (`INR`, integer paise, GST `CGST`/`SGST`/`IGST` + HSN/SAC, April–March FY invoice numbering, UPI QR field ready, `Asia/Kolkata` timezone), and **Pilot Billing Mode** (manual NEFT/IMPS/UPI bank-transfer activation + webhook-ready Razorpay adapter) are **locked** — see [06-folder-structure-and-conventions.md](06-folder-structure-and-conventions.md). Remaining commercial/policy items (exact pricing, tier split, advance/conflict edge cases) are tracked in [Section 9](#9-open-product-decisions--assumptions).
 
 ---
 
@@ -294,17 +295,21 @@ The following modules and capabilities are **strictly excluded** from MVP implem
 - **[03-subscription-entitlements.md](03-subscription-entitlements.md):** Basic / Advanced / Premium entitlement matrix, backend guards, grace period & expiry state machine, SaaS billing lifecycle.
 - **[04-security-compliance.md](04-security-compliance.md):** JWT/refresh rotation, tenant-spoofing defense, RBAC, rate limiting, audit logs, PII/file upload security, secrets rules.
 - **[05-mvp-roadmap.md](05-mvp-roadmap.md):** Step-by-step build checklist, dependencies, acceptance criteria for all 12 MVP priorities, and launch gates.
+- **[06-folder-structure-and-conventions.md](06-folder-structure-and-conventions.md):** Locked tech stack, monorepo folder tree, coding/naming rules, API envelope, SQLAlchemy/Alembic & frontend conventions.
 
 ---
 
 ## 9. Open Product Decisions & Assumptions
 
-Please review and confirm these items before application coding begins:
+**Locked Product Decisions (v1.1):**
+- **Launch Market & Tax Regime:** **India-first** (`INR` / integer paise, GST `CGST`/`SGST`/`IGST` + HSN/SAC codes, April–March FY numbering e.g. `INV/2026-27/0001`, UPI QR field ready, `Asia/Kolkata` default timezone), with per-tenant configurable tax toggle so non-GST or future international studios remain supported.
+- **Pilot Billing Mode:** Manual NEFT/IMPS/UPI bank-transfer activation by Super Admin first, with webhook-ready `SaasBillingProvider` (Razorpay-ready).
 
-1. **Primary Launch Market & Tax Regime:** Is MVP launching **India-first** (INR, GST CGST/SGST/IGST, HSN/SAC codes, FY April–March invoice numbering, UPI QR) or **global** (multi-currency, generic tax labels)? *Baseline assumes India-ready configurable tax model that works globally when GST is disabled.*
-2. **Default Print Formats per Plan:** Should **58mm/80mm Thermal Print** and **A4 PDF Download** be included in **Basic**, or gated to **Advanced/Premium**? (See proposed split in [03-subscription-entitlements.md](03-subscription-entitlements.md).)
-3. **Advance Payments Without an Invoice:** Confirm whether Studio Owners may record an **unallocated advance** at Booking time (applied later to an Invoice) *or* if every advance must immediately create a receipt/invoice. *Baseline supports unallocated advances linked to `customer_id` + optional `booking_id`/`order_id`.*
-4. **Booking Conflict Behavior:** Should overlapping shoots be a **soft warning** (owner can override, since one owner may hire freelancers) or a **hard block**? *Baseline assumes soft warning.*
-5. **Overpayment Handling:** Should recording a payment larger than `balance_due` be blocked (`400`), or allowed as customer credit? *Baseline blocks invoice over-allocation and records excess only via explicit unallocated advance.*
-6. **Void vs. Credit Note Policy:** For tax-registered studios, verify local accountant preference on allowing `Void` on same-day unpaid invoices vs. always issuing a `Credit Note`.
-7. **WhatsApp Sharing in MVP:** Confirm whether MVP includes only a downloadable PDF + `wa.me` manual share link (zero API approval required) vs. paid WhatsApp Business API integration (deferred recommended).
+**Remaining Open Decisions (Confirm Before Feature Coding):**
+
+1. **Default Print Formats per Plan:** Should **58mm/80mm Thermal Print** and **A4 PDF Download** be included in **Basic**, or gated to **Advanced/Premium**? (See proposed split in [03-subscription-entitlements.md](03-subscription-entitlements.md).)
+2. **Advance Payments Without an Invoice:** Confirm whether Studio Owners may record an **unallocated advance** at Booking time (applied later to an Invoice) *or* if every advance must immediately create a receipt/invoice. *Baseline supports unallocated advances linked to `customer_id` + optional `booking_id`/`order_id`.*
+3. **Booking Conflict Behavior:** Should overlapping shoots be a **soft warning** (owner can override, since one owner may hire freelancers) or a **hard block**? *Baseline assumes soft warning.*
+4. **Overpayment Handling:** Should recording a payment larger than `balance_due` be blocked (`422`), or allowed as customer credit? *Baseline blocks invoice over-allocation and records excess only via explicit unallocated advance.*
+5. **Void vs. Credit Note Policy:** For GST-registered Indian studios, verify CA preference on allowing `Void` on same-day unpaid invoices vs. always issuing a `Credit Note`.
+6. **WhatsApp Sharing in MVP:** Confirm whether MVP includes only a downloadable PDF + `wa.me` manual share link (zero API approval required) vs. paid WhatsApp Business API integration (deferred recommended).
